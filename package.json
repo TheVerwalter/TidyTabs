@@ -2,10 +2,28 @@
   "name": "tidytabs",
   "version": "10.0.0",
   "private": true,
+  "type": "module",
+  "description": "Automatically organize your tabs with AI — inspired by Arc Browser",
+  "license": "MIT",
+  "author": "BigFabe / Fabi",
   "scripts": {
-    "clean": "rm -rf dist",
+    "clean": "rm -rf dist web-ext-artifacts",
     "build:firefox": "mkdir -p dist/firefox && cp -r shared popup options background icons dist/firefox/ && cp firefox/manifest.json dist/firefox/manifest.json",
     "build:chrome": "mkdir -p dist/chrome && cp -r shared popup options background icons dist/chrome/ && cp chrome/manifest.json dist/chrome/manifest.json",
-    "build": "npm run clean && npm run build:firefox && npm run build:chrome"
+    "build": "npm run clean && npm run build:firefox && npm run build:chrome",
+    "lint:firefox": "web-ext lint --source-dir=dist/firefox --pretty",
+    "check:js": "node --check shared/api.js shared/browser.js shared/privacy.js shared/tab-utils.js background/background.js popup/popup.js options/options.js",
+    "check:chrome": "node --check chrome/manifest.json 2>/dev/null; node --input-type=commonjs -e \"JSON.parse(require('fs').readFileSync('chrome/manifest.json','utf8')); console.log('chrome manifest ok')\"",
+    "check:firefox": "node --check firefox/manifest.json 2>/dev/null; node --input-type=commonjs -e \"JSON.parse(require('fs').readFileSync('firefox/manifest.json','utf8')); console.log('firefox manifest ok')\"",
+    "check:parity": "node scripts/parity-check.js",
+    "package:verify": "npm run build && node scripts/package.js verify",
+    "package:firefox": "npm run build:firefox && node scripts/package.js firefox",
+    "package:chrome": "npm run build:chrome && node scripts/package.js chrome",
+    "package": "npm run build && node scripts/package.js all",
+    "test:unit": "node --test tests/*.test.mjs",
+    "test": "npm run test:unit && npm run check:js && npm run check:firefox && npm run check:chrome && npm run build && npm run check:parity"
+  },
+  "devDependencies": {
+    "web-ext": "^10.5.0"
   }
 }

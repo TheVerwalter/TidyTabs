@@ -5,8 +5,12 @@ node_modules/
 dist/
 web-ext-artifacts/
 
-# Packaged extension bundles
+# Packaged extension bundles (built reproducibly via `npm run package`)
 tidytabs-firefox-*.zip
+tidytabs-chrome-*.zip
+
+# Source archives produced during packaging
+tidytabs-*-src.zip
 
 # Environment files
 .env

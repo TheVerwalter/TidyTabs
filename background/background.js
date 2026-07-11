@@ -5,11 +5,15 @@
 import api from '../shared/browser.js'
 import { callLLM, classifySingleTab } from '../shared/api.js'
 import { isInternalUrl } from '../shared/tab-utils.js'
+import { readConsent, isConsentValidForSettings } from '../shared/privacy.js'
 
 const sessionStore = api.storage.session || api.storage.local
 const pendingTabsCache = new Map();
 let pendingTabsLoaded = false;
 const RATE_LIMIT_MS = 1000;
+
+const CONSENT_REQUIRED_KEYS = ['apiKey', 'apiUrl', 'model', 'temperature', 'answerLanguage', 'systemPrompt', 'singleTabPrompt']
+const ALL_SETTINGS_KEYS = [...CONSENT_REQUIRED_KEYS, 'autoSortNewTabs']
 
 async function getPendingTabs() {
     if (!pendingTabsLoaded) {
@@ -51,6 +55,19 @@ async function setLastApiCall(value) {
     await sessionStore.set({ lastApiCall: value });
 }
 
+/**
+ * Load the full settings plus the current consent record, and decide whether
+ * the extension is allowed to transmit to the API right now. Returns
+ * { allowed, settings, consent, reason }. `reason` is a secret-free,
+ * user-facing string (never includes the API key).
+ */
+async function getSettingsAndConsent(keys) {
+    const settings = await api.storage.local.get(keys || CONSENT_REQUIRED_KEYS)
+    const consent = await readConsent(api.storage.local)
+    const decision = isConsentValidForSettings(consent, settings)
+    return { allowed: decision.allowed, settings, consent, reason: decision.reason }
+}
+
 api.commands.onCommand.addListener(async (command) => {
     if (command === 'sort-tabs-now') {
         await sortTabsQuick();
@@ -60,8 +77,9 @@ api.commands.onCommand.addListener(async (command) => {
 api.tabs.onCreated.addListener(async (tab) => {
     if (!tab.windowId) return;
 
-    const settings = await api.storage.local.get(['autoSortNewTabs']);
+    const { allowed, settings } = await getSettingsAndConsent(ALL_SETTINGS_KEYS)
     if (!settings.autoSortNewTabs) return;
+    if (!allowed) return;
 
     if (tab.url && !isInternalUrl(tab.url)) {
         await sortSingleTab(tab.id);
@@ -88,15 +106,22 @@ api.tabs.onRemoved.addListener(async (tabId) => {
 
 async function sortTabsQuick() {
     try {
-        const settings = await api.storage.local.get(['apiKey', 'apiUrl', 'model', 'temperature', 'answerLanguage', 'systemPrompt', 'singleTabPrompt']);
+        const { allowed, settings, reason } = await getSettingsAndConsent();
+
+        if (!settings.apiKey && !allowed) {
+            showNotification('API key missing', 'Open Settings to add your API key and accept the privacy notice.');
+            api.runtime.openOptionsPage();
+            return;
+        }
 
         if (!settings.apiKey) {
-            api.notifications.create('missing-api-key', {
-                type: 'basic',
-                iconUrl: api.runtime.getURL('icons/icon-48.png'),
-                title: 'TidyTabs',
-                message: 'API key missing'
-            });
+            showNotification('API key missing', 'Open Settings to add your API key.');
+            api.runtime.openOptionsPage();
+            return;
+        }
+
+        if (!allowed) {
+            showNotification('Consent required', reason || 'Open Settings to review and accept before sorting.');
             api.runtime.openOptionsPage();
             return;
         }
@@ -111,10 +136,7 @@ async function sortTabsQuick() {
         if (sortableTabs.length < 2) return;
 
         // Map tab IDs to their new index in the sortable list
-        const tabIdMap = new Map();
-        sortableTabs.forEach((tab, index) => {
-            tabIdMap.set(tab.id, index);
-        });
+        const tabIdMap = new Set(sortableTabs.map(t => t.id));
 
         // Fetch existing groups
         const groupMap = new Map();
@@ -129,10 +151,8 @@ async function sortTabsQuick() {
             let hostname = 'unknown';
             try { hostname = new URL(tab.url).hostname; } catch (e) { }
 
-            let openerIndex = undefined;
-            if (tab.openerTabId !== undefined && tabIdMap.has(tab.openerTabId)) {
-                openerIndex = tabIdMap.get(tab.openerTabId);
-            }
+            // Only keep the opener id if it is part of the same sortable set
+            const openerId = (tab.openerTabId !== undefined && tabIdMap.has(tab.openerTabId)) ? tab.openerTabId : undefined;
 
             const groupName = tab.groupId !== undefined && tab.groupId !== -1 ? groupMap.get(tab.groupId) : undefined;
 
@@ -141,7 +161,7 @@ async function sortTabsQuick() {
                 id: tab.id,
                 title: tab.title || 'Untitled',
                 url: hostname,
-                openerIndex,
+                openerTabId: openerId,
                 groupName
             };
         });
@@ -154,18 +174,24 @@ async function sortTabsQuick() {
 
         // Create groups
         for (const group of groups) {
-            if (group.tabs.length === 0) continue;
-            const tabIds = group.tabs.map(t => t.id).filter(Boolean);
+            if (!group.tabs || group.tabs.length === 0) continue;
+            const tabIds = group.tabs.map(t => t && t.id).filter(id => id !== undefined && id !== null);
             if (tabIds.length === 0) continue;
+            // De-duplicate, just in case the validation ever relaxes
+            const uniqueIds = [...new Set(tabIds)];
 
             try {
-                const groupId = await api.tabs.group({ tabIds });
+                const groupId = await api.tabs.group({ tabIds: uniqueIds });
                 try { await api.tabGroups.update(groupId, { title: group.name }); } catch (e) { }
             } catch (e) { }
         }
 
+        showNotification('Tabs organized', `${groups.length} group${groups.length === 1 ? '' : 's'} created.`);
+
     } catch (error) {
-        console.error('Sort error:', error);
+        // Never log the API key. error.message comes from our own code and
+        // never contains the key.
+        console.error('Sort error:', error && error.message ? error.message : 'unknown error');
     }
 }
 
@@ -178,8 +204,13 @@ async function sortSingleTab(tabId) {
             return;
         }
 
-        const settings = await api.storage.local.get(['apiKey', 'apiUrl', 'model', 'temperature', 'answerLanguage', 'systemPrompt', 'singleTabPrompt']);
+        const { allowed, settings, reason } = await getSettingsAndConsent();
         if (!settings.apiKey) return;
+        if (!allowed) {
+            // Do not silently transmit; abort auto-sort until consent is fixed.
+            console.error('Auto-sort blocked:', reason || 'consent required');
+            return;
+        }
 
         const tab = await api.tabs.get(tabId);
         if (isInternalUrl(tab.url)) return;
@@ -194,18 +225,34 @@ async function sortSingleTab(tabId) {
         await setLastApiCall(Date.now());
         const result = await classifySingleTab(settings, tabId, tab.title, hostname, existingGroups);
 
-        if (result.groupName) {
-            const existingGroup = allGroups.find(g => g.title === result.groupName);
+        const groupName = result && typeof result.groupName === 'string' ? result.groupName.trim() : '';
+        if (!groupName) return;
 
-            if (existingGroup) {
-                try { await api.tabs.group({ tabIds: [tabId], groupId: existingGroup.id }); } catch (e) { }
-            } else {
+        const existingGroup = allGroups.find(g => g.title === groupName);
+
+        if (existingGroup) {
+            try { await api.tabs.group({ tabIds: [tabId], groupId: existingGroup.id }); } catch (e) { }
+        } else {
+            try {
                 const groupId = await api.tabs.group({ tabIds: [tabId] });
-                try { await api.tabGroups.update(groupId, { title: result.groupName }); } catch (e) { }
-            }
+                try { await api.tabGroups.update(groupId, { title: groupName }); } catch (e) { }
+            } catch (e) { }
         }
 
     } catch (error) {
-        console.error('Single tab sort error:', error);
+        console.error('Single tab sort error:', error && error.message ? error.message : 'unknown error');
+    }
+}
+
+function showNotification(title, message) {
+    try {
+        api.notifications.create({
+            type: 'basic',
+            iconUrl: api.runtime.getURL('icons/icon-48.png'),
+            title: title || 'TidyTabs',
+            message: message || ''
+        });
+    } catch (_e) {
+        // notifications may be disabled or unsupported; never fatal
     }
 }

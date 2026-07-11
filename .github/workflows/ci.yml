@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Lint, build, parity, package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Audit (blocking at high severity)
+        run: npm audit --audit-level=high
+
+      - name: Unit tests (node:test)
+        run: npm run test:unit
+
+      - name: JS syntax check
+        run: npm run check:js
+
+      - name: JSON manifests valid
+        run: |
+          node --input-type=commonjs -e "JSON.parse(require('fs').readFileSync('firefox/manifest.json','utf8')); console.log('firefox manifest ok')"
+          node --input-type=commonjs -e "JSON.parse(require('fs').readFileSync('chrome/manifest.json','utf8')); console.log('chrome manifest ok')"
+          node --input-type=commonjs -e "JSON.parse(require('fs').readFileSync('package.json','utf8')); console.log('package.json ok')"
+
+      - name: Build both bundles
+        run: npm run build
+
+      - name: Source / bundle parity
+        run: npm run check:parity
+
+      - name: Lint Firefox bundle (web-ext)
+        run: npm run lint:firefox
+
+      - name: Package both browsers
+        run: npm run package
+
+      - name: Verify deterministic packaging (cross-run hash match)
+        run: npm run package:verify
+
+      - name: Verify packaged zips
+        run: |
+          test -f "tidytabs-firefox-$(node --input-type=commonjs -p "require('./package.json').version").zip"
+          test -f "tidytabs-chrome-$(node --input-type=commonjs -p "require('./package.json').version").zip"
+          unzip -l "tidytabs-firefox-$(node --input-type=commonjs -p "require('./package.json').version").zip" | grep -q "manifest.json"
+          unzip -l "tidytabs-chrome-$(node --input-type=commonjs -p "require('./package.json').version").zip" | grep -q "manifest.json"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tidytabs-bundles
+          path: |
+            dist/
+            tidytabs-firefox-*.zip
+            tidytabs-chrome-*.zip
+          if-no-files-found: error
+          retention-days: 14

@@ -3,6 +3,7 @@
  */
 
 import api from '../shared/browser.js'
+import { isAllowedApiUrl, normalizeApiUrl, readConsent, writeConsent, isConsentValidForSettings, CONSENT_KEY } from '../shared/privacy.js'
 
 const DEFAULT_SYSTEM_PROMPT = `You are a browser tab organizer. Your goal: clarity.
 
@@ -41,6 +42,7 @@ const DEFAULT_MODEL = 'google/gemini-2.5-flash-lite';
 
 const apiKeyInput = document.getElementById('apiKey');
 const apiUrlInput = document.getElementById('apiUrl');
+const apiUrlValidation = document.getElementById('apiUrlValidation');
 const modelInput = document.getElementById('model');
 const temperatureInput = document.getElementById('temperature');
 const shortcutPopup = document.getElementById('shortcutPopup');
@@ -54,6 +56,10 @@ const statusEl = document.getElementById('status');
 const resetSystemPromptBtn = document.getElementById('resetSystemPrompt');
 const resetSingleTabPromptBtn = document.getElementById('resetSingleTabPrompt');
 
+const consentCheck = document.getElementById('consentCheck');
+const consentStatus = document.getElementById('consentStatus');
+const consentCard = document.getElementById('consentCard');
+
 const isMac = navigator.platform.toUpperCase().includes('MAC');
 const isFirefox = typeof api.runtime.getBrowserInfo === 'function';
 
@@ -63,9 +69,32 @@ function clampTemperature(value, fallback = 0.3) {
     return Math.min(2, Math.max(0, parsed))
 }
 
+function showConsentStatus(state, message) {
+    consentStatus.classList.remove('ok', 'warn');
+    consentStatus.textContent = message || '';
+    if (state === 'ok') consentStatus.classList.add('ok');
+    else if (state === 'warn') consentStatus.classList.add('warn');
+}
+
+function validateApiUrlUI(rawUrl) {
+    const result = isAllowedApiUrl(rawUrl)
+    if (!result.ok) {
+        apiUrlInput.classList.add('invalid');
+        apiUrlValidation.classList.remove('hidden', 'ok');
+        apiUrlValidation.classList.add('bad');
+        apiUrlValidation.textContent = result.reason;
+        return false;
+    }
+    apiUrlInput.classList.remove('invalid');
+    apiUrlValidation.classList.remove('hidden', 'bad');
+    apiUrlValidation.classList.add('ok');
+    apiUrlValidation.textContent = `Allowed endpoint: ${result.url.origin}`;
+    return true;
+}
+
 // Load saved settings
 document.addEventListener('DOMContentLoaded', async () => {
-    const settings = await api.storage.local.get(['apiKey', 'apiUrl', 'model', 'temperature', 'autoSortNewTabs', 'answerLanguage', 'systemPrompt', 'singleTabPrompt']);
+    const settings = await api.storage.local.get(['apiKey', 'apiUrl', 'model', 'temperature', 'autoSortNewTabs', 'answerLanguage', 'systemPrompt', 'singleTabPrompt', CONSENT_KEY]);
     if (settings.apiKey) apiKeyInput.value = settings.apiKey;
     apiUrlInput.value = settings.apiUrl || DEFAULT_API_URL;
     modelInput.value = settings.model || DEFAULT_MODEL;
@@ -75,16 +104,59 @@ document.addEventListener('DOMContentLoaded', async () => {
     systemPromptInput.value = settings.systemPrompt || DEFAULT_SYSTEM_PROMPT;
     singleTabPromptInput.value = settings.singleTabPrompt || DEFAULT_SINGLE_TAB_PROMPT;
 
-    // Load current shortcuts
-    const commands = await api.commands.getAll();
-    for (const cmd of commands) {
-        if (cmd.name === '_execute_action' && cmd.shortcut) {
-            shortcutPopup.value = cmd.shortcut;
-        }
-        if (cmd.name === 'sort-tabs-now' && cmd.shortcut) {
-            shortcutSort.value = cmd.shortcut;
-        }
+    // Consent state
+    const consent = settings[CONSENT_KEY] || await readConsent(api.storage.local);
+    const consentRecord = consent && typeof consent === 'object' ? consent : null;
+    const decision = isConsentValidForSettings(consentRecord || { given: false }, settings);
+    if (decision.allowed) {
+        consentCheck.checked = true;
+        showConsentStatus('ok', 'Consent recorded for the configured API endpoint.');
+    } else if (consentRecord && consentRecord.given) {
+        // Had consent, but endpoint changed or version mismatch
+        consentCheck.checked = false;
+        showConsentStatus('warn', 'Re-accept consent for the current API endpoint by checking the box and saving.');
+    } else {
+        consentCheck.checked = false;
+        showConsentStatus('warn', 'Consent required before API-backed sorting or automatic sorting can run.');
     }
+
+    validateApiUrlUI(apiUrlInput.value);
+
+    // Load current shortcuts
+    try {
+        const commands = await api.commands.getAll();
+        for (const cmd of commands) {
+            if (cmd.name === '_execute_action' && cmd.shortcut) {
+                shortcutPopup.value = cmd.shortcut;
+            }
+            if (cmd.name === 'sort-tabs-now' && cmd.shortcut) {
+                shortcutSort.value = cmd.shortcut;
+            }
+        }
+    } catch (_e) {
+        // commands API may be unavailable in some contexts
+    }
+});
+
+apiUrlInput.addEventListener('input', () => {
+    validateApiUrlUI(apiUrlInput.value);
+    if (consentCheck.checked) {
+        showConsentStatus('warn', 'You changed the API URL — re-check the box and Save to update consent.');
+    }
+});
+
+consentCheck.addEventListener('change', () => {
+    if (!consentCheck.checked) {
+        showConsentStatus('warn', 'Consent not given. API-backed sorting will be blocked.');
+        return;
+    }
+    const result = isAllowedApiUrl(apiUrlInput.value || DEFAULT_API_URL);
+    if (!result.ok) {
+        showConsentStatus('warn', 'Fix the API URL first.');
+        consentCheck.checked = false;
+        return;
+    }
+    showConsentStatus('ok', `Consent will apply to: ${result.url.origin}`);
 });
 
 // Shortcut recording - only available in Firefox (Chrome uses chrome://extensions/shortcuts)
@@ -154,17 +226,41 @@ setupShortcutInput(shortcutSort, 'sort-tabs-now');
 
 // Save settings
 saveBtn.addEventListener('click', async () => {
-    await api.storage.local.set({
+    const rawUrl = apiUrlInput.value.trim() || DEFAULT_API_URL;
+    const urlOk = validateApiUrlUI(rawUrl);
+    if (!urlOk) {
+        showStatus('visible');
+        statusEl.classList.add('ok');
+        statusEl.style.color = '#c66';
+        statusEl.textContent = 'Fix the API URL before saving.';
+        setTimeout(() => statusEl.classList.remove('visible'), 3000);
+        return;
+    }
+
+    const settingsToStore = {
         apiKey: apiKeyInput.value.trim(),
-        apiUrl: apiUrlInput.value.trim() || DEFAULT_API_URL,
+        apiUrl: normalizeApiUrl(rawUrl) || DEFAULT_API_URL,
         model: modelInput.value.trim() || DEFAULT_MODEL,
         temperature: clampTemperature(temperatureInput.value, 0.3),
         autoSortNewTabs: autoSortCheckbox.checked,
         answerLanguage: answerLanguageInput.value.trim() || 'English',
         systemPrompt: systemPromptInput.value.trim() || DEFAULT_SYSTEM_PROMPT,
         singleTabPrompt: singleTabPromptInput.value.trim() || DEFAULT_SINGLE_TAB_PROMPT
-    });
+    };
+    await api.storage.local.set(settingsToStore);
+
+    // Persist consent decision AFTER settings are saved, so it references the
+    // final normalized API URL.
+    if (consentCheck.checked) {
+        await writeConsent(api.storage.local, { given: true, apiUrl: settingsToStore.apiUrl });
+        showConsentStatus('ok', 'Consent recorded for the configured API endpoint.');
+    } else {
+        await writeConsent(api.storage.local, { given: false });
+        showConsentStatus('warn', 'Consent not given. API-backed sorting will be blocked.');
+    }
+
     showStatus();
+    statusEl.style.color = '';
 });
 
 resetSystemPromptBtn.addEventListener('click', () => {

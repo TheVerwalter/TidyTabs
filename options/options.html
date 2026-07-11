@@ -139,12 +139,144 @@
         .status.visible {
             opacity: 1;
         }
+
+        .consent-card {
+            margin-bottom: 24px;
+            padding: 14px;
+            background: #222;
+            border: 1px solid #3a3a3a;
+            border-radius: 6px;
+        }
+
+        .consent-card h2 {
+            font-size: 13px;
+            color: #fff;
+            margin-bottom: 8px;
+        }
+
+        .consent-card p {
+            font-size: 12px;
+            line-height: 1.5;
+            color: #aaa;
+            margin-bottom: 8px;
+        }
+
+        .consent-card ul {
+            margin: 0 0 10px 18px;
+            padding: 0;
+            font-size: 12px;
+            line-height: 1.5;
+            color: #999;
+        }
+
+        .consent-card ul li {
+            margin-bottom: 2px;
+        }
+
+        .consent-card code {
+            background: #2a2a2a;
+            padding: 1px 4px;
+            border-radius: 3px;
+            font-size: 11px;
+        }
+
+        .consent-check {
+            display: flex;
+            align-items: flex-start;
+            gap: 8px;
+            margin-top: 10px;
+            padding-top: 10px;
+            border-top: 1px solid #333;
+        }
+
+        .consent-check input[type="checkbox"] {
+            width: auto;
+            margin-top: 2px;
+        }
+
+        .consent-check label {
+            display: block;
+            font-size: 12px;
+            color: #ddd;
+            margin-bottom: 0;
+        }
+
+        .consent-status {
+            margin-top: 10px;
+            font-size: 12px;
+            color: #888;
+        }
+
+        .consent-status.ok {
+            color: #6c6;
+        }
+
+        .consent-status.warn {
+            color: #ca0;
+        }
+
+        input.invalid {
+            border-color: #c66;
+        }
+
+        .url-validation {
+            margin-top: 4px;
+            font-size: 11px;
+        }
+
+        .url-validation.ok {
+            color: #6c6;
+        }
+
+        .url-validation.bad {
+            color: #c66;
+        }
     </style>
 </head>
 
 <body>
     <div class="container">
         <h1>TidyTabs</h1>
+
+        <div class="consent-card" id="consentCard">
+            <h2>Privacy &amp; data disclosure</h2>
+            <p>
+                TidyTabs organizes your tabs by sending a short summary of each open tab to a
+                Large Language Model (LLM) API. The endpoint and model are the ones you configure
+                below — the extension developer does not run a backend, analytics, or advertising.
+            </p>
+            <p><strong>What is sent, and when:</strong></p>
+            <ul>
+                <li>When you click <strong>Sort</strong> (or trigger “Sort now”), the title and
+                    hostname/domain of each sortable tab in the current window are sent to your
+                    configured API endpoint. Full page URLs and page body/DOM content are never sent.</li>
+                <li>When <strong>Automatically sort new tabs</strong> is enabled, the same fields
+                    for a single new tab are sent (once) when that tab finishes loading.</li>
+                <li>Your <strong>API key</strong> is sent only as an <code>Authorization</code>
+                    header to your chosen API endpoint. It is never logged or stored anywhere
+                    except this browser's local extension storage.</li>
+            </ul>
+            <p>
+                Your settings are stored only in this browser. They are removed when you uninstall
+                the extension or clear extension data. The retention and privacy of anything sent
+                to your API provider is governed by that provider’s own policy. Read the
+                <a href="https://github.com/TheVerwalter/TidyTabs/blob/main/PRIVACY.md"
+                    target="_blank" rel="noopener noreferrer">full privacy notice</a>.
+            </p>
+            <p>
+                Nothing is sent until you check the box below and Save. Changing the API URL
+                requires you to re-accept before any new requests are made.
+            </p>
+            <div class="consent-check">
+                <input type="checkbox" id="consentCheck">
+                <label for="consentCheck">
+                    I understand TidyTabs will send tab titles, domains, and my API key to my
+                    configured API endpoint only, and I consent to that for the endpoint
+                    entered below.
+                </label>
+            </div>
+            <div class="consent-status" id="consentStatus"></div>
+        </div>
 
         <div class="section">
             <div class="section-title">API</div>
@@ -157,7 +289,8 @@
             <div class="field">
                 <label>API URL</label>
                 <input type="url" id="apiUrl" placeholder="https://openrouter.ai/api/v1">
-                <div class="hint">For Ollama: http://localhost:11434/v1</div>
+                <div class="hint">Default: OpenRouter. For Ollama: http://localhost:11434/v1. HTTPS required for remote endpoints; local http (localhost/127.0.0.1/::1) is allowed.</div>
+                <div class="url-validation hidden" id="apiUrlValidation"></div>
             </div>
 
             <div class="field">
